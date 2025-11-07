@@ -59,32 +59,21 @@ void HandlePositionTriggers()
          {
             double priceOpen = OrderGetDouble(ORDER_PRICE_OPEN);
             ENUM_ORDER_TYPE_TIME time_in_force = (ENUM_ORDER_TYPE_TIME)OrderGetInteger(ORDER_TYPE_TIME);
-            int digits = (int)SymbolInfoInteger(managedStates[i].symbol, SYMBOL_DIGITS); // digits 변수 선언 위치 조정
-
-            // --- 수정된 부분 시작 ---
-            // 최종적으로 OrderModify에 전달될 SL, TP 값 결정
+            
             double final_orderSL = 0.0;
             double final_orderTP = 0.0;
 
-            // SL 설정: LIMIT 모드이고 가격이 유효할 때만 GUI 가격 사용
             if (managedStates[i].sl_is_limit && managedStates[i].sl_price > 0)
             {
                final_orderSL = managedStates[i].sl_price;
             }
-            // BID 모드이거나 가격이 0 이하면 브로커 레벨 SL 설정 안 함 (0.0 전달)
-
-            // TP 설정: LIMIT 모드이고 가격이 유효할 때만 GUI 가격 사용
             if (managedStates[i].tp3_is_limit && managedStates[i].tp3_price > 0)
             {
                final_orderTP = managedStates[i].tp3_price;
             }
-            // BID 모드이거나 가격이 0 이하면 브로커 레벨 TP 설정 안 함 (0.0 전달)
-            // --- 수정된 부분 끝 ---
-
 
             if (tradeHandler.OrderModify(managedStates[i].original_input_ticket,
                                        priceOpen,
-                                       // 수정된 최종 SL/TP 값 사용
                                        final_orderSL > 0 ? NormalizeDouble(final_orderSL, digits) : 0.0,
                                        final_orderTP > 0 ? NormalizeDouble(final_orderTP, digits) : 0.0,
                                        time_in_force,
@@ -108,7 +97,6 @@ void HandlePositionTriggers()
       }
       else // 오픈 포지션 처리
       {
-         // --- 오픈 포지션의 LIMIT 모드 TP/SL 설정 로직 확인 ---
          if(managedStates[i].ticket == 0) continue;
 
          if(!PositionSelectByTicket(managedStates[i].ticket))
@@ -117,6 +105,85 @@ void HandlePositionTriggers()
             RemovePositionFromManaged(i);
             continue;
          }
+
+        // =========================================================================================
+        // ▼▼▼ [최종 제안 코드] 네이티브(수동) TP/SL 변경 감지 및 EA 상태 양방향 동기화 로직 ▼▼▼
+        // =========================================================================================
+        double nativeSL = PositionGetDouble(POSITION_SL);
+        double nativeTP = PositionGetDouble(POSITION_TP);
+        double point = SymbolInfoDouble(managedStates[i].symbol, SYMBOL_POINT);
+        bool isSyncNeeded = false;
+
+        // --- 1. SL 동기화 체크 ---
+        // CASE A: 사용자가 수동으로 SL을 설정/변경했고, 그 값이 EA의 LIMIT 설정과 다를 때
+        if (nativeSL > 0 && (!managedStates[i].sl_is_limit || MathAbs(nativeSL - managedStates[i].sl_price) > point))
+        {
+            PrintMessage(StringFormat("포지션 #%d: 수동 SL 설정/변경 감지. EA를 LIMIT 모드로 전환하고 가격(%s)을 동기화합니다.", managedStates[i].ticket, DoubleToString(nativeSL)));
+            managedStates[i].sl_is_limit = true;
+            managedStates[i].sl_price = nativeSL;
+            isSyncNeeded = true;
+        }
+        // CASE B: 사용자가 수동으로 SL을 제거했고, EA는 LIMIT 모드로 알고 있을 때
+        else if (nativeSL == 0 && managedStates[i].sl_is_limit && managedStates[i].sl_price > 0)
+        {
+            PrintMessage(StringFormat("포지션 #%d: 수동 SL 제거 감지. EA를 BID 모드로 전환하고 SL 가격을 0으로 동기화합니다.", managedStates[i].ticket));
+            managedStates[i].sl_is_limit = false;
+            managedStates[i].sl_price = 0;
+            isSyncNeeded = true;
+        }
+
+        // --- 2. TP 동기화 체크 ---
+        // CASE A: 사용자가 수동으로 TP를 설정/변경했고, 그 값이 EA의 LIMIT 설정과 다를 때
+        if (nativeTP > 0 && (!managedStates[i].tp3_is_limit || MathAbs(nativeTP - managedStates[i].tp3_price) > point))
+        {
+            PrintMessage(StringFormat("포지션 #%d: 수동 TP 설정/변경 감지. EA를 LIMIT 모드로 전환하고 가격(%s)을 동기화합니다.", managedStates[i].ticket, DoubleToString(nativeTP)));
+            managedStates[i].tp3_is_limit = true;
+            managedStates[i].tp3_price = nativeTP;
+            isSyncNeeded = true;
+        }
+        // CASE B: 사용자가 수동으로 TP를 제거했고, EA는 LIMIT 모드로 알고 있을 때
+        else if (nativeTP == 0 && managedStates[i].tp3_is_limit && managedStates[i].tp3_price > 0)
+        {
+            PrintMessage(StringFormat("포지션 #%d: 수동 TP 제거 감지. EA를 BID 모드로 전환하고 TP3 가격을 0으로 동기화합니다.", managedStates[i].ticket));
+            managedStates[i].tp3_is_limit = false;
+            managedStates[i].tp3_price = 0;
+            isSyncNeeded = true;
+        }
+
+        // --- 3. 동기화가 필요하면 실제 데이터(g_변수, GUI, 파일) 업데이트 ---
+        if (isSyncNeeded)
+        {
+            // g_ 변수 업데이트 (GUI와 파일 저장을 위해)
+            for(int j = 1; j <= MAX_TICKETS_INPUT; j++)
+            {
+               if(g_tickets[j] == managedStates[i].original_input_ticket)
+               {
+                  g_sl_is_limit[j] = managedStates[i].sl_is_limit;
+                  g_sl_prices[j] = managedStates[i].sl_price;
+                  g_tp3_is_limit[j] = managedStates[i].tp3_is_limit;
+                  g_tp3_prices[j] = managedStates[i].tp3_price;
+                  break;
+               }
+            }
+
+            SaveSettings(); // 변경사항을 파일에 즉시 저장
+
+            // GUI 패널 즉시 새로고침
+            if(InpShowPanel && CheckPointer(GUIManager.GetTradePanel()) != POINTER_INVALID)
+            {
+               CPanelDataManager* dataManager = GUIManager.GetTradePanel().GetDataManager();
+               if(CheckPointer(dataManager) != POINTER_INVALID)
+               {
+                  dataManager.LoadPanelData(); // g_변수 -> GUI
+               }
+            }
+            
+            // 동기화 후에는 이번 틱의 로직을 건너뛰고, 다음 틱에서 새로운 상태로 다시 시작
+            continue; 
+        }
+        // =========================================================================================
+        // ▲▲▲ [최종 제안 코드] 동기화 로직 끝 ▲▲▲
+        // =========================================================================================
 
          if(!SymbolInfoTick(managedStates[i].symbol, tick))
          {
@@ -147,7 +214,6 @@ void HandlePositionTriggers()
                   uint errorCode = tradeHandler.ResultRetcode();
                   Print("포지션 #", managedStates[i].ticket, " SL 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                   
-                  // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트하여 계속 시도하지 않도록 함
                   if(errorCode == 10027) // AUTO_TRADING_DISABLED
                   {
                      managedStates[i].sl_triggered = true;
@@ -172,7 +238,6 @@ void HandlePositionTriggers()
                   uint errorCode = tradeHandler.ResultRetcode();
                   Print("포지션 #", managedStates[i].ticket, " TP3 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                   
-                  // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트
                   if(errorCode == 10027) // AUTO_TRADING_DISABLED
                   {
                      managedStates[i].tp3_triggered = true;
@@ -182,11 +247,10 @@ void HandlePositionTriggers()
                continue; 
             }
             
-            // SL LIMIT 모드 (포지션 SL 설정) <-- 이 부분 확인!
+            // SL LIMIT 모드 (포지션 SL 설정)
             if(!managedStates[i].sl_triggered && managedStates[i].sl_price > 0 && managedStates[i].sl_is_limit)
             {
                double currentSL = PositionGetDouble(POSITION_SL);
-               // LIMIT 모드일 때만 PositionModify 실행
                if(MathAbs(currentSL - managedStates[i].sl_price) > SymbolInfoDouble(managedStates[i].symbol, SYMBOL_POINT) * 0.1 )
                {
                   if(tradeHandler.PositionModify(managedStates[i].ticket, managedStates[i].sl_price, PositionGetDouble(POSITION_TP)))
@@ -208,12 +272,10 @@ void HandlePositionTriggers()
                 }
             }
 
-
-            // TP3 LIMIT 모드 (포지션 TP 설정) <-- 이 부분 확인!
+            // TP3 LIMIT 모드 (포지션 TP 설정)
             if(!managedStates[i].tp3_triggered && managedStates[i].tp3_price > 0 && managedStates[i].tp3_is_limit)
             {
                double currentTP = PositionGetDouble(POSITION_TP);
-               // LIMIT 모드일 때만 PositionModify 실행
                if(MathAbs(currentTP - managedStates[i].tp3_price) > SymbolInfoDouble(managedStates[i].symbol, SYMBOL_POINT) * 0.1 )
                {
                   if(tradeHandler.PositionModify(managedStates[i].ticket, PositionGetDouble(POSITION_SL), managedStates[i].tp3_price))
@@ -235,15 +297,14 @@ void HandlePositionTriggers()
                 }
             }
 
-
             // TP2 트리거 (부분 청산)
             if(!managedStates[i].tp2_triggered && 
                managedStates[i].tp2_price > 0 && managedStates[i].tp2_lots > 0 && 
                currentPrice >= managedStates[i].tp2_price)
             {
                PrintMessage(StringFormat("TP2 트리거: 포지션 #%d, 가격: %s", managedStates[i].ticket, DoubleToString(currentPrice, digits)));
-               double closeVolume = MathMin(managedStates[i].tp2_lots, currentVolume); // currentVolume은 포지션 전체 볼륨
-               if(closeVolume > SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_MIN) - SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_STEP)/2.0 ) // 최소 거래량 이상일 때만
+               double closeVolume = MathMin(managedStates[i].tp2_lots, currentVolume);
+               if(closeVolume > SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_MIN) - SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_STEP)/2.0 )
                {
                   if(tradeHandler.PositionClosePartial(managedStates[i].ticket, closeVolume))
                   {
@@ -255,7 +316,6 @@ void HandlePositionTriggers()
                      uint errorCode = tradeHandler.ResultRetcode();
                      Print("포지션 #", managedStates[i].ticket, " TP2 부분 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                      
-                     // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트
                      if(errorCode == 10027) // AUTO_TRADING_DISABLED
                      {
                         managedStates[i].tp2_triggered = true;
@@ -272,7 +332,7 @@ void HandlePositionTriggers()
             {
                PrintMessage(StringFormat("TP1 트리거: 포지션 #%d, 가격: %s", managedStates[i].ticket, DoubleToString(currentPrice, digits)));
                double closeVolume = MathMin(managedStates[i].tp1_lots, currentVolume);
-                if(closeVolume > SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_MIN) - SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_STEP)/2.0 )
+               if(closeVolume > SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_MIN) - SymbolInfoDouble(managedStates[i].symbol, SYMBOL_VOLUME_STEP)/2.0 )
                {
                   if(tradeHandler.PositionClosePartial(managedStates[i].ticket, closeVolume))
                   {
@@ -284,7 +344,6 @@ void HandlePositionTriggers()
                      uint errorCode = tradeHandler.ResultRetcode();
                      Print("포지션 #", managedStates[i].ticket, " TP1 부분 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                      
-                     // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트
                      if(errorCode == 10027) // AUTO_TRADING_DISABLED
                      {
                         managedStates[i].tp1_triggered = true;
@@ -294,12 +353,12 @@ void HandlePositionTriggers()
                }
             }
          }
-         // --- 매도 포지션 처리 (매수와 대칭적으로 수정) ---
+         // --- 매도 포지션 처리 ---
          else if(posType == POSITION_TYPE_SELL)
          {
             // SL 트리거 (BID 모드) - 매도는 ASK 가격이 SL 도달
             if(!managedStates[i].sl_triggered && managedStates[i].sl_price > 0 &&
-               !managedStates[i].sl_is_limit && currentPrice >= managedStates[i].sl_price) // 매도는 currentPrice(ask) >= sl_price
+               !managedStates[i].sl_is_limit && currentPrice >= managedStates[i].sl_price)
             {
                PrintMessage(StringFormat("SL 트리거 (BID): 포지션 #%d, 가격: %s", managedStates[i].ticket, DoubleToString(currentPrice, digits)));
                if(tradeHandler.PositionClose(managedStates[i].ticket))
@@ -312,7 +371,6 @@ void HandlePositionTriggers()
                   uint errorCode = tradeHandler.ResultRetcode();
                   Print("포지션 #", managedStates[i].ticket, " SL 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                   
-                  // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트
                   if(errorCode == 10027) // AUTO_TRADING_DISABLED
                   {
                      managedStates[i].sl_triggered = true;
@@ -324,7 +382,7 @@ void HandlePositionTriggers()
             
             // TP3 트리거 (BID 모드) - 매도는 ASK 가격이 TP 도달
             if(!managedStates[i].tp3_triggered && managedStates[i].tp3_price > 0 &&
-               !managedStates[i].tp3_is_limit && currentPrice <= managedStates[i].tp3_price) // 매도는 currentPrice(ask) <= tp3_price
+               !managedStates[i].tp3_is_limit && currentPrice <= managedStates[i].tp3_price)
             {
                PrintMessage(StringFormat("TP3 트리거 (BID): 포지션 #%d, 가격: %s", managedStates[i].ticket, DoubleToString(currentPrice, digits)));
                if(tradeHandler.PositionClose(managedStates[i].ticket))
@@ -337,7 +395,6 @@ void HandlePositionTriggers()
                   uint errorCode = tradeHandler.ResultRetcode();
                   Print("포지션 #", managedStates[i].ticket, " TP3 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                   
-                  // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트
                   if(errorCode == 10027) // AUTO_TRADING_DISABLED
                   {
                      managedStates[i].tp3_triggered = true;
@@ -347,7 +404,7 @@ void HandlePositionTriggers()
                continue;
             }
 
-            // SL LIMIT 모드 (포지션 SL 설정) <-- 이 부분 확인!
+            // SL LIMIT 모드 (포지션 SL 설정)
             if(!managedStates[i].sl_triggered && managedStates[i].sl_price > 0 && managedStates[i].sl_is_limit)
             {
                double currentSL = PositionGetDouble(POSITION_SL);
@@ -372,7 +429,7 @@ void HandlePositionTriggers()
                 }
             }
 
-            // TP3 LIMIT 모드 (포지션 TP 설정) <-- 이 부분 확인!
+            // TP3 LIMIT 모드 (포지션 TP 설정)
             if(!managedStates[i].tp3_triggered && managedStates[i].tp3_price > 0 && managedStates[i].tp3_is_limit)
             {
                double currentTP = PositionGetDouble(POSITION_TP);
@@ -400,7 +457,7 @@ void HandlePositionTriggers()
             // TP2 트리거 (부분 청산) - 매도는 ASK 가격이 TP2 도달
             if(!managedStates[i].tp2_triggered && 
                managedStates[i].tp2_price > 0 && managedStates[i].tp2_lots > 0 && 
-               currentPrice <= managedStates[i].tp2_price) // 매도는 currentPrice(ask) <= tp2_price
+               currentPrice <= managedStates[i].tp2_price)
             {
                PrintMessage(StringFormat("TP2 트리거: 포지션 #%d, 가격: %s", managedStates[i].ticket, DoubleToString(currentPrice, digits)));
                double closeVolume = MathMin(managedStates[i].tp2_lots, currentVolume);
@@ -416,7 +473,6 @@ void HandlePositionTriggers()
                      uint errorCode = tradeHandler.ResultRetcode();
                      Print("포지션 #", managedStates[i].ticket, " TP2 부분 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                      
-                     // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트
                      if(errorCode == 10027) // AUTO_TRADING_DISABLED
                      {
                         managedStates[i].tp2_triggered = true;
@@ -429,7 +485,7 @@ void HandlePositionTriggers()
             // TP1 트리거 (부분 청산) - 매도는 ASK 가격이 TP1 도달
             if(!managedStates[i].tp1_triggered && 
                managedStates[i].tp1_price > 0 && managedStates[i].tp1_lots > 0 && 
-               currentPrice <= managedStates[i].tp1_price) // 매도는 currentPrice(ask) <= tp1_price
+               currentPrice <= managedStates[i].tp1_price)
             {
                PrintMessage(StringFormat("TP1 트리거: 포지션 #%d, 가격: %s", managedStates[i].ticket, DoubleToString(currentPrice, digits)));
                double closeVolume = MathMin(managedStates[i].tp1_lots, currentVolume);
@@ -445,7 +501,6 @@ void HandlePositionTriggers()
                      uint errorCode = tradeHandler.ResultRetcode();
                      Print("포지션 #", managedStates[i].ticket, " TP1 부분 청산 실패. 에러: ", errorCode, ", ", tradeHandler.ResultRetcodeDescription());
                      
-                     // 자동 거래 비활성화 오류인 경우 트리거 상태를 업데이트
                      if(errorCode == 10027) // AUTO_TRADING_DISABLED
                      {
                         managedStates[i].tp1_triggered = true;
