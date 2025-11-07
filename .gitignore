@@ -1,0 +1,69 @@
+# MQL5 PartialTP_Manager_EA Git Ignore File
+
+# 컴파일된 실행 파일
+*.ex5
+*.ex4
+
+# 로그 파일
+*.log
+*.txt
+
+# 설정 파일 (필요에 따라 주석 해제)
+# PartialTPManager_Settings.bin
+
+# 임시 파일
+*.tmp
+*.tmp.*
+
+# 백업 파일
+*.bak
+*_backup.*
+backup/
+
+# IDE 관련 파일
+*.mt5proj
+*.mt5prop
+*.layout
+*.tpl
+
+# 메타에디터 캐시
+*.mc
+
+# 트레이딩 히스토리 파일
+*.hst
+*.fxt
+
+# 차트 설정 파일
+*.chr
+
+# 최적화 결과
+*.opt
+
+# 리포트 파일
+*.htm
+*.html
+
+# 프로필 파일
+*.ini
+
+# 시스템 파일
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# 디버그 파일
+*.dbg
+debug/
+
+# 테스트 파일
+test/
+tests/
+
+# 빌드 출력 디렉토리
+build/
+output/
+
+# 사용자별 설정 (필요에 따라 주석 해제)
+# MQL5/Profiles/
+# MQL5/Tester/
+# MQL5/Files/
